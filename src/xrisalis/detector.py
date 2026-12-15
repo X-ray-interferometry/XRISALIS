@@ -1,16 +1,9 @@
 """Detector model.
 
-For now the :class:`Detector` carries only what the field-of-view derivation
-needs — the pixel pitch and the physical extent along the fringe (DETY) axis —
-plus a shape label. It is deliberately a small, explicit object so it can later
-grow the rest of the detector physics without changing call sites:
-
-* full pixel geometry (pitch, gaps, tiling) and detector shape;
-* per-event **positional reconstruction via charge-cloud modeling** (splitting
-  charge across neighboring pixels, then estimating the sub-pixel impact
-  position) — the hook is :meth:`reconstruct_position`, not implemented yet;
-* Nyquist checks that the pixel pitch samples the fringe spacing
-  ``Δy_f = λ / beam_angle``.
+The :class:`Detector` holds the pixel pitch, the physical extent along the
+fringe (DETY) axis used by the field-of-view derivation, a shape label and,
+optionally, a segmented focal plane of :class:`Chip` objects. It also checks
+that the pixel pitch samples the fringe spacing ``Δy_f = λ / beam_angle``.
 
 Lengths are meters (the package's internal detector unit); astropy length
 Quantities are accepted and converted.
@@ -81,17 +74,17 @@ class Detector:
     Parameters
     ----------
     pixel_m : float
-        Pixel pitch [m] (astropy length Quantity accepted). Reserved for future
-        Nyquist / charge-cloud use; not required by the field-of-view geometry.
+        Pixel pitch [m] (astropy length Quantity accepted). Used by
+        :meth:`samples_fringe`; not required by the field-of-view geometry.
     half_extent_m : float, optional
         Half-size of the sensitive area along the fringe (DETY) axis [m]. When
         given, it caps the illuminated region used in the geometric field of
         view (the fringe packet must land on the physical detector). If None,
-        the mirror's illuminated region (``W * num_pairs``) sets the limit.
+        the baseline's ``footprint`` sets the limit.
     half_extent_cross_m : float, optional
-        Half-size along the cross (DETZ) axis [m]. Reserved (DETZ is 0 in v1).
+        Half-size along the cross (DETZ) axis [m]. Currently unused.
     shape : str
-        Detector shape label ('rect' for now).
+        Detector shape label ('rect').
     name : str
         Optional identifier.
     """
@@ -120,7 +113,7 @@ class Detector:
     ):
         """Build a default focal plane: one chip per baseline, tiled in a strip.
 
-        Each baseline's pattern (fringe extent ``W*num_pairs`` along DETY, shadow
+        Each baseline's pattern (fringe extent ``footprint`` along DETY, shadow
         extent ``Wz`` along DETZ) gets its own chip. Chips are uniform (sized to
         the largest baseline, times ``margin``) and tiled along the cross axis
         (``axis='y'``, the default) with ``gap_m`` between them, centered on the
@@ -131,9 +124,7 @@ class Detector:
         gap_m = _to_m(gap_m)
         bls = instrument.baselines
         # uniform chip size from the widest pattern (+ margin)
-        wy = margin * max(
-            getattr(b, "overlap_span", b.W * b.num_pairs) for b in bls
-        )  # fringe (x) extent
+        wy = margin * max(b.footprint for b in bls)      # fringe (x) extent
         wz = margin * max(getattr(b, "Wz", 1e-2) for b in bls)  # cross (y) extent
         nx = int(math.ceil(wy / pixel_m))
         ny = int(math.ceil(wz / pixel_m))
@@ -229,18 +220,6 @@ class Detector:
         """True if the pixel pitch Nyquist-samples the fringe (≥ ``min_samples``/period)."""
         dyf = self.fringe_spacing_m(wavelength_m, beam_angle)
         return (dyf / self.pixel_m) >= min_samples
-
-    def reconstruct_position(self, *args, **kwargs):
-        """Placeholder for charge-cloud sub-pixel position reconstruction.
-
-        Not implemented yet — the detector currently reports the exact impact
-        position (see :func:`xrisalis.simulate.simulate_positions`). This is the
-        intended hook for splitting the charge cloud across pixels and
-        estimating the reconstructed position (with its bias/blur).
-        """
-        raise NotImplementedError(
-            "charge-cloud positional reconstruction is not implemented yet"
-        )
 
     def __repr__(self):
         s = f"Detector(pixel={self.pixel_m * 1e6:.3g} um"

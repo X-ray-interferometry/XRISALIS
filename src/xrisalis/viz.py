@@ -11,7 +11,7 @@ chroma-symmetric in CAM02-UCS (see :mod:`xrisalis.colormaps`). The previous
 hand-picked map is still available as ``xri_legacy``, either per call
 (``cmap="legacy"``) or globally via :func:`set_cmap`.
 
-Functions take the restructured objects (or plain arrays) and an optional
+Functions take xrisalis objects (or plain arrays) and an optional
 ``ax``; each returns the Matplotlib ``Axes`` (or ``Figure``) so plots compose.
 """
 
