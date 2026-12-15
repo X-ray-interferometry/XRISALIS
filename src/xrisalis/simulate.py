@@ -19,7 +19,7 @@ from .pointing import attitude_at
 from .units import is_skycoord, to_radec_deg, to_seconds
 
 # ==========================================================================
-# from fringes.py
+# Fringe and diffraction sampling
 # ==========================================================================
 
 
@@ -82,7 +82,8 @@ def sample_detector_positions(
         Off-axis angle [rad] per photon (same length as energies).
     rng : np.random.Generator, optional
     pure_diffraction, pure_fringes : bool
-        Diagnostic switches, as in the legacy code.
+        Diagnostic switches: sample only the single-slit diffraction envelope,
+        or only the two-beam fringes.
     max_iter : int
         Cap on accept-reject iterations. Photons still unplaced after this many
         rounds have a fringe packet that cannot land on the detector (source
@@ -112,7 +113,7 @@ def sample_detector_positions(
     pitch ``slat_pitch``, each filled by the *global* two-beam fringe (period
     ``lambda/beam_angle``, shifted by the source term ``D*sin(theta)``). Keeping
     the fringe global preserves the interferometric phase that reconstruction
-    reads. ``slat_pitch = W`` gives a contiguous comb (the legacy behavior);
+    reads. ``slat_pitch = W`` gives a contiguous comb;
     ``slat_pitch > W`` opens dark gaps between patches.
     """
     rng = np.random.default_rng() if rng is None else rng
@@ -409,7 +410,7 @@ def simulate_detz(baseline_id, energy_j, theta_perp, baselines, rng=None):
 
 
 # ==========================================================================
-# from generate.py
+# Photon generation
 # ==========================================================================
 
 
@@ -655,7 +656,7 @@ def generate_photons(source, arf, exposure, rng=None, lightcurve=None,
 
 
 # ==========================================================================
-# from redistribute.py
+# Detector stage
 # ==========================================================================
 
 
@@ -758,7 +759,7 @@ def redistribute(
     time_v = photons.time[valid]
     ra_v, dec_v = photons.ra_deg[valid], photons.dec_deg[valid]
 
-    # 2) fringe positioning -> DETY [m]; DETZ cross-axis reserved (0 for v1).
+    # 2) fringe positioning -> DETY [m].
     # PHYSICS: the fringe spacing is set by the photon's TRUE wavelength (the
     # actual light that interferes), so positions are sampled with the true
     # energy. Reconstruction, however, only knows the DETECTED (channel) energy.

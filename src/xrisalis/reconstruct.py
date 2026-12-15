@@ -30,7 +30,7 @@ def _resolve_fov_arcsec(
     Precedence when ``fov_arcsec is None``: the imaging FoV cached on the
     EventList at redistribute time (includes the coherence term), else
     :meth:`Interferometer.field_of_view` (geometry only, no RMF here), else a
-    legacy 1.6 mas fallback (with a warning). An explicit ``fov_arcsec`` (number
+    default of 1.6 mas (with a warning). An explicit ``fov_arcsec`` (number
     or Quantity) is always honored.
     """
     if fov_arcsec is not None:
@@ -82,7 +82,7 @@ def _grid_safe_fov_arcsec(
 
 
 # ==========================================================================
-# from transform.py
+# Image transforms (IFFT, IFT)
 # ==========================================================================
 
 # optional acceleration, silent fallback to numpy
@@ -97,7 +97,7 @@ except Exception:  # pragma: no cover
 
 
 def _grid_params(fov, samples, min_baseline_D, max_wavelength, error):
-    """Sample spacing d and window size n for the gridded IFFT (legacy formula)."""
+    """Sample spacing d and window size n for the gridded IFFT."""
     d = (fov) / np.max(samples)
     n = np.ceil(1 / (2 * d * (min_baseline_D / max_wavelength) * error)).astype(int)
     return d, int(n)
@@ -125,9 +125,9 @@ def ifft_image(
     energies_j : ndarray    event energies [J] (for wavelength range)
     min_baseline_D : float  shortest baseline length [m]
     samples : (int,int)     output pixel grid
-    error : float           grid oversampling control (legacy)
+    error : float           grid oversampling control
     coherence : (N,) float, optional
-        Recovery **option 2** (uv-domain matched-filter Wiener). Per-photon
+        uv-domain matched-filter (Wiener) deconvolution. Per-photon
         chromatic coherence factors ``D(N)`` from :func:`compute_uv`
         (``coherence_R=R``). When given, each uv cell is estimated by the
         maximum-likelihood matched filter for phasors scattered as
@@ -257,7 +257,7 @@ def ift_image(uv, vis, fov, npix=256, mem_budget_mb=256):
 
 
 # ==========================================================================
-# from uvgrid.py
+# uv coordinates and visibilities
 # ==========================================================================
 
 
@@ -290,7 +290,7 @@ def filter_events(
 
 
 def make_fringe_taper(spec):
-    """Return a callable w(N) -> weight for the fringe-order taper (option 4).
+    """Return a callable w(N) -> weight for the fringe-order taper.
 
     ``spec`` may be:
       * None                         -> no taper (weights = 1)
@@ -413,9 +413,9 @@ def compute_uv(
         Resolving power R = E/sigma_E. When given, a third array of per-photon
         chromatic coherence factors ``D(N) = exp(-2 pi^2 N^2 / R^2)`` is
         returned alongside the *raw* phasors (no ``fringe_taper`` folded in),
-        for the gridded matched-filter Wiener of :func:`ifft_image` (recovery
-        option 2). In this mode ``fringe_taper`` is ignored — the matched filter
-        supplies its own (optimal, D-shaped) fringe weighting.
+        for the gridded matched-filter Wiener of :func:`ifft_image`. In this mode
+        ``fringe_taper`` is ignored — the matched filter supplies its own
+        (optimal, D-shaped) fringe weighting.
 
     Returns
     -------
@@ -462,7 +462,7 @@ def compute_uv(
             bs = np.asarray(boresight)[sel]
             fval = fval * np.exp(-2j * np.pi * (u * bs[:, 0] + v * bs[:, 1]))
 
-        # option 4: fringe-order taper (only when not deconvolving)
+        # fringe-order taper (only when not deconvolving)
         if taper is not None:
             fval = fval * taper(N)
 
@@ -484,7 +484,7 @@ def compute_uv(
 
 
 # ==========================================================================
-# from reconstruct.py
+# Reconstruction
 # ==========================================================================
 
 
@@ -596,12 +596,12 @@ def reconstruct(events,
         Returned in ``meta['phase_center_deg']``.
     instrument : Interferometer
     method : {'IFFT', 'IFT'}
-        The 'bin uv?' branch: gridded inverse FFT, or direct inverse DFT.
+        Gridded inverse FFT ('IFFT') or direct inverse Fourier sum ('IFT').
     fov_arcsec : float or None
         Field of view (largest axis) in arcseconds. If None (default), it is
         derived from the instrument/detector optics — the imaging FoV cached on
         the EventList at redistribute time, else
-        :meth:`Interferometer.field_of_view` (see docs/fov_from_instrument.md).
+        :meth:`Interferometer.field_of_view`.
         Pass a number or Quantity to override.
     energy_kev : optional (e_lo, e_hi) detected-energy band [keV].
     baseline_bounds : optional (lo, hi) inclusive range of baseline indices.
@@ -610,11 +610,11 @@ def reconstruct(events,
     samples : (int,int)  output grid for IFFT.
     npix : int           output grid for IFT.
     fringe_taper : None | float | callable
-        Recovery **option 4**. Down-weights high fringe-order (chromatically
+        Fringe-order taper. Down-weights high fringe-order (chromatically
         decohered) photons. A number is the Gaussian cutoff ``n_cut`` in fringe
-        orders; see :func:`~xrisalis.reconstruct.uvgrid.make_fringe_taper`.
+        orders; see :func:`make_fringe_taper`.
     deconvolve : float, optional
-        Recovery **option 2** (IFFT only): the detector resolving power
+        Matched-filter deconvolution (IFFT only): the detector resolving power
         ``R = E/sigma_E`` (see :func:`resolving_power`). Turns on the gridded
         matched-filter Wiener deconvolution (see :func:`ifft_image`), which
         weights each binned photon by its own chromatic coherence ``D(N)`` and
@@ -761,7 +761,7 @@ def reconstruct_subbands(
     phase_center=None,
     verbose=False,
 ):
-    """Recovery **option 3**: energy sub-band (multi-frequency) synthesis.
+    """Energy sub-band (multi-frequency) synthesis.
 
     Reconstructs each detected-energy band separately and combines the images on
     a common grid. Each narrow band has a cleaner, less chromatic uv-sampling, so

@@ -67,7 +67,7 @@ class Baseline(ABC):
 
     def field_of_view(self, energy_kev=None, R=None, detector=None,
                       which="imaging", coherence_factor=1.0):
-        """Half-angle field of view [rad] (see docs/fov_from_instrument.md).
+        """Half-angle field of view [rad].
 
         * **geometry** — the white-light fringe must land on the footprint
           (capped by the detector extent): ``half / (D/beta - L)``.
@@ -238,20 +238,11 @@ class ArbitraryCombinerBaseline(Baseline):
 
 
 class PellicleBaseline(Baseline):
-    """PLACEHOLDER — pellicle (beamsplitter) combiner.
+    """Pellicle (beamsplitter) combiner, without an optical model.
 
-    Not implemented yet; constructing it works, simulating with it raises
-    NotImplementedError. Start from :class:`ArbitraryCombinerBaseline`, which
-    already gives fringes in a hard-edged overlap window, and add e.g.:
-
-    * two output ports (reflected / transmitted arm) with complementary
-      fringes (phase shifted by pi); return the port as the patch index of
-      :meth:`sample_dety` and give :attr:`footprint` the extent per port;
-    * energy-dependent fringe visibility (pellicle figure, path matching);
-    * per-port throughput. A throughput common to all
-      photons belongs in the ARF rather than here.
-
-    Keep the base-class conventions — fringe maxima at
+    Constructing it works; simulating with it raises NotImplementedError until
+    :attr:`footprint` and :meth:`sample_dety` are implemented. Keep the
+    base-class conventions — fringe maxima at
     :meth:`fringe_offset`, spacing :meth:`fringe_spacing` — and reconstruction
     works unchanged. Extra design parameters are kept in ``self.parameters``.
     """
@@ -273,7 +264,7 @@ class PellicleBaseline(Baseline):
 
 
 # ==========================================================================
-# from interferometer.py
+# Interferometer
 # ==========================================================================
 
 
@@ -343,7 +334,7 @@ class Interferometer:
         """Build an interferometer with one baseline per ARF baseline length.
 
         ``baseline`` is a callable ``D -> Baseline`` (default: the Willingale
-        slatted mirror).
+        slatted mirror). For example::
 
             Interferometer.from_arf(arf, baseline=lambda D: ArbitraryCombinerBaseline(
                 D, beam_angle=4.85e-6, overlap_width=0.026))
