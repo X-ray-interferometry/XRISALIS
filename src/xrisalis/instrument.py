@@ -129,9 +129,6 @@ class SlattedMirrorBaseline(Baseline):
         mirr_reflec=None,
         Wz=1e-2,
         slat_pitch=None,
-        combiner="slatted",
-        overlap_width=None,
-        visibility=1.0,
     ):
         if beam_angle is None:
             if W is None or L is None:
@@ -202,7 +199,7 @@ class SlattedMirrorBaseline(Baseline):
 
 
 class ArbitraryCombinerBaseline(Baseline):
-    """Idealized two-beam combiner (e.g. an AEI-type beamsplitter).
+    """Idealized two-beam combiner.
 
     Fringes of spacing ``lambda/beam_angle`` and contrast ``visibility`` (0-1),
     NO diffraction: the interferogram is a top-hat window of width
@@ -241,7 +238,7 @@ class ArbitraryCombinerBaseline(Baseline):
 
 
 class PellicleBaseline(Baseline):
-    """PLACEHOLDER — pellicle (beamsplitter) combiner, e.g. the AEI X3 design.
+    """PLACEHOLDER — pellicle (beamsplitter) combiner.
 
     Not implemented yet; constructing it works, simulating with it raises
     NotImplementedError. Start from :class:`ArbitraryCombinerBaseline`, which
@@ -251,7 +248,7 @@ class PellicleBaseline(Baseline):
       fringes (phase shifted by pi); return the port as the patch index of
       :meth:`sample_dety` and give :attr:`footprint` the extent per port;
     * energy-dependent fringe visibility (pellicle figure, path matching);
-    * per-port throughput (~30 % per arm for AEI). A throughput common to all
+    * per-port throughput. A throughput common to all
       photons belongs in the ARF rather than here.
 
     Keep the base-class conventions — fringe maxima at
@@ -346,7 +343,7 @@ class Interferometer:
         """Build an interferometer with one baseline per ARF baseline length.
 
         ``baseline`` is a callable ``D -> Baseline`` (default: the Willingale
-        slatted mirror). E.g. an AEI-type idealized combiner::
+        slatted mirror).
 
             Interferometer.from_arf(arf, baseline=lambda D: ArbitraryCombinerBaseline(
                 D, beam_angle=4.85e-6, overlap_width=0.026))

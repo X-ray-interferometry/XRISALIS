@@ -115,10 +115,6 @@ def sample_detector_positions(
     reads. ``slat_pitch = W`` gives a contiguous comb (the legacy behavior);
     ``slat_pitch > W`` opens dark gaps between patches.
     """
-    if getattr(baseline, "combiner", "slatted") == "arbitrary":
-        return sample_arbitrary_positions(
-            baseline, energies_j, thetas, rng=rng, return_slat=return_slat
-        )
     rng = np.random.default_rng() if rng is None else rng
     thetas = np.asarray(thetas, dtype=float)
     energies_j = np.ravel(np.asarray(energies_j, dtype=float))
@@ -774,18 +770,13 @@ def redistribute(
     # is stored so the ideal (true-energy) reconstruction can be compared against.
     # VIGNETTE: beyond a baseline's geometric (detection) FoV the fringe packet
     # misses the detector, so those photons are never placed (the sampler alone
-    # does not enforce this edge and stalls far outside it); the 'arbitrary'
-    # combiner receives every photon along the fringe axis by design. Across
+    # does not enforce this edge and stalls far outside it); combiners that do
+    # not vignette (``vignettes = False``) have an infinite detection FoV. Across
     # it (DETZ) the field is set by the beam angle, |theta_perp| <= beta/2.
     # Placements the sampler cannot make come back as NaN too; all are dropped.
     fov = np.array(
         [
-            (
-                np.inf
-                if b.combiner == "arbitrary"
-                else b.field_of_view(which="detection"),
-                b.field_of_view(which="cross"),
-            )
+            (b.field_of_view(which="detection"), b.field_of_view(which="cross"))
             for b in instrument.baselines
         ]
     )
