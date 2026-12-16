@@ -12,6 +12,10 @@ interpretable quality metrics:
                  perfect-but-blurred image scores well, not penalized for the
                  finite beam).
 
+It also fits source positions without an image, from the photons' own fringe
+phases (:func:`fit_position`; :func:`position_sums`, :func:`add_sums` and
+:func:`position_from_sums` for event lists too large to fit at once).
+
 Pure NumPy — no astropy needed (it reads plain arrays / a SimputSource's public
 attributes), so it is testable without a FITS backend. Coordinate convention
 matches :func:`xrisalis.reconstruct.reconstruct`: ``image[row, col]`` with
@@ -21,6 +25,7 @@ micro-arcseconds.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -133,6 +138,258 @@ def _match(recovered, truth):
         used.add(j)
         errs.append(float(d[j]))
     return np.array(errs)
+
+
+# ------------------------------------------------- fringe-phase astrometry
+def position_sums(uv, vis, weights, about=(0.0, 0.0)):
+    """
+    Sums over photons that give a point source's position and uncertainty, linearised
+    about a trial offset. Sums from separate event lists with the same phase centre can be
+    combined with :func:`add_sums`; accurate when the source lies well within a beam of
+    the trial offset.
+
+    Parameters:
+    ===========
+    uv: ndarray, shape (N, 2)
+        Each photon's (u, v) in wavelengths, as from
+        :func:`xrisalis.reconstruct.visibilities`.
+
+    vis: ndarray of complex, shape (N,)
+        Each photon's fringe phasor.
+
+    weights: ndarray, shape (N,)
+        Each photon's weight, normally its chromatic coherence ``coh``.
+
+    about: (float, float), optional
+        Trial offset (East, North) from the phase centre in uas; default (0, 0).
+
+    Returns:
+    ========
+    sums: dict
+        ``about`` (the trial offset), ``n`` (number of photons), ``grad`` (2,), ``hess``
+        (2, 2) and ``var`` (2, 2): the gradient, curvature and phase-scatter variance of
+        the weighted dirty image at the trial offset, for :func:`position_from_sums`.
+    """
+    q = 2 * np.pi * np.asarray(uv)
+    w = np.asarray(weights)
+    ell = np.array([about[1], about[0]]) / RAD2UAS  # (North, East), radians
+    ph = np.asarray(vis) * np.exp(1j * (q @ ell))
+    return {
+        "about": np.asarray(about, float),
+        "n": len(ph),
+        "grad": (w * ph.imag) @ q,
+        "hess": np.einsum("n,ni,nj->ij", w * ph.real, q, q),
+        "var": np.einsum("n,ni,nj->ij", (w * ph.imag) ** 2, q, q),
+    }
+
+
+def add_sums(a, b):
+    """
+    Combines two sets of :func:`position_sums` taken about the same trial offset, as for
+    chunks of one observation. Raises a ValueError if the two were taken about
+    different offsets.
+
+    Parameters:
+    ===========
+    a: dict
+        Sums from :func:`position_sums`.
+
+    b: dict
+        Sums from :func:`position_sums`, about the same offset as ``a``.
+
+    Returns:
+    ========
+    sums: dict
+        The combined sums, in the same form as the inputs.
+    """
+    if not np.allclose(a["about"], b["about"]):
+        raise ValueError("sums must be linearised about the same offset")
+    return {
+        "about": a["about"],
+        **{k: a[k] + b[k] for k in ("n", "grad", "hess", "var")},
+    }
+
+
+def position_from_sums(sums):
+    """
+    A point source's position and its uncertainty, from :func:`position_sums`.
+
+    Parameters:
+    ===========
+    sums: dict
+        Sums from :func:`position_sums` (or :func:`add_sums`).
+
+    Returns:
+    ========
+    east: float
+        Offset East of the phase centre, in uas.
+
+    north: float
+        Offset North of the phase centre, in uas.
+
+    cov: ndarray, shape (2, 2)
+        Covariance of (east, north) in uas^2, estimated from the photons' phase scatter.
+
+    n: int
+        Number of photons used.
+    """
+    hinv = np.linalg.inv(sums["hess"])
+    step = -hinv @ sums["grad"] * RAD2UAS  # (North, East)
+    cov = hinv @ sums["var"] @ hinv * RAD2UAS**2
+    swap = np.array([[0, 1], [1, 0]])  # (North, East) -> (East, North)
+    return (
+        float(sums["about"][0] + step[1]),
+        float(sums["about"][1] + step[0]),
+        swap @ cov @ swap,
+        sums["n"],
+    )
+
+
+def dirty_peak(uv, vis, weights, half_width_uas, pixel_uas):
+    """
+    The brightest point of the weighted dirty image within a square search field
+    around the phase centre, on a coarse pixel grid. Used as the starting point for
+    :func:`fit_position`.
+
+    Parameters:
+    ===========
+    uv: ndarray, shape (N, 2)
+        Each photon's (u, v) in wavelengths, as from
+        :func:`xrisalis.reconstruct.visibilities`.
+
+    vis: ndarray of complex, shape (N,)
+        Each photon's fringe phasor.
+
+    weights: ndarray, shape (N,)
+        Each photon's weight, normally its chromatic coherence ``coh``.
+
+    half_width_uas: float
+        Half-width of the search field, in uas.
+
+    pixel_uas: float
+        Largest pixel size to use, in uas.
+
+    Returns:
+    ========
+    east: float
+        Offset East of the phase centre of the brightest pixel, in uas.
+
+    north: float
+        Offset North of the phase centre of the brightest pixel, in uas.
+    """
+    hw = half_width_uas / RAD2UAS
+    du = 1.0 / (4.0 * hw)  # image period 4x the half-width: no aliasing inside it
+    n = int(2 ** np.ceil(np.log2(4.0 * half_width_uas / pixel_uas)))
+    idx = np.rint(np.asarray(uv) / du).astype(int) % n
+    flat = idx[:, 0] * n + idx[:, 1]  # rows North (u), columns East (v)
+    wv = np.asarray(weights) * np.asarray(vis)
+    grid = np.bincount(flat, wv.real, n * n) + 1j * np.bincount(flat, wv.imag, n * n)
+    img = np.fft.ifft2(grid.reshape(n, n)).real
+    ell = np.fft.fftfreq(n) / du * RAD2UAS  # pixel offsets, uas
+    outside = np.abs(ell) > half_width_uas
+    img[outside, :] = -np.inf
+    img[:, outside] = -np.inf
+    i, j = np.unravel_index(np.argmax(img), img.shape)
+    return float(ell[j]), float(ell[i])
+
+
+def _dirty_value(q, vis, weights, about):
+    """Weighted dirty image at the offset ``about`` (East, North; uas)."""
+    ell = np.array([about[1], about[0]]) / RAD2UAS  # (North, East), radians
+    return float(np.sum(weights * (vis * np.exp(1j * (q @ ell))).real))
+
+
+def fit_position(
+    uv, vis, weights, start=None, half_width_uas=None, tol=0.01, max_iter=20
+):
+    """
+    Position of an unresolved source from its photons' fringe phases: the peak of the
+    weighted dirty image, found to a fraction of its uncertainty without gridding.
+    Starts from the brightest point of a coarse dirty image (:func:`dirty_peak`)
+    unless given a starting point. Warns if it does not converge.
+
+    Parameters:
+    ===========
+    uv: ndarray, shape (N, 2)
+        Each photon's (u, v) in wavelengths, as from
+        :func:`xrisalis.reconstruct.visibilities`.
+
+    vis: ndarray of complex, shape (N,)
+        Each photon's fringe phasor.
+
+    weights: ndarray, shape (N,)
+        Each photon's weight, normally its chromatic coherence ``coh``.
+
+    start: (float, float), optional
+        Starting offset (East, North) from the phase centre in uas; None searches
+        for one.
+
+    half_width_uas: float, optional
+        Half-width of the search field in uas, when ``start`` is None; default 32
+        times the finest fringe period.
+
+    tol: float, optional
+        Convergence tolerance, as a fraction of the position uncertainty; default
+        0.01.
+
+    max_iter: int, optional
+        Largest number of refinement steps; default 20.
+
+    Returns:
+    ========
+    east: float
+        Offset East of the phase centre, in uas.
+
+    north: float
+        Offset North of the phase centre, in uas.
+
+    cov: ndarray, shape (2, 2)
+        Covariance of (east, north) in uas^2, estimated from the photons' phase
+        scatter.
+
+    n: int
+        Number of photons used.
+    """
+    uv, vis, w = np.asarray(uv), np.asarray(vis), np.asarray(weights)
+    q = 2 * np.pi * uv
+    period = RAD2UAS / np.hypot(uv[:, 0], uv[:, 1]).max()  # finest fringe, uas
+    max_step = period / 4  # about the half-width of the main lobe
+    if start is None:
+        hw = 32 * period if half_width_uas is None else half_width_uas
+        start = dirty_peak(uv, vis, w, hw, period / 4)
+    about = np.asarray(start, float)
+    value = _dirty_value(q, vis, w, about)
+    converged = False
+    for _ in range(max_iter):
+        sums = position_sums(uv, vis, w, about)
+        east, north, cov, _ = position_from_sums(sums)
+        if np.all(np.linalg.eigvalsh(sums["hess"]) > 0):  # at a peak: Newton step
+            step = np.array([east, north]) - about
+        else:  # not at a peak: step uphill
+            grad = -sums["grad"][::-1]  # dI/d(East, North)
+            step = grad / np.hypot(*grad) * max_step
+        length = np.hypot(*step)
+        if length > max_step:
+            step *= max_step / length
+        for _ in range(30):  # only accept steps that raise the dirty image
+            trial = _dirty_value(q, vis, w, about + step)
+            if trial >= value:
+                break
+            step /= 2
+        about, value = about + step, max(trial, value)
+        sigma = np.sqrt(np.trace(cov) / 2) if np.trace(cov) > 0 else np.inf
+        if np.hypot(*step) < tol * sigma:
+            converged = True
+            break
+    sums = position_sums(uv, vis, w, about)
+    if not np.all(np.linalg.eigvalsh(sums["hess"]) > 0):
+        raise ValueError("no peak of the dirty image found near the start")
+    if not converged:
+        warnings.warn(f"fit_position did not converge in {max_iter} steps")
+    hinv = np.linalg.inv(sums["hess"])
+    cov = hinv @ sums["var"] @ hinv * RAD2UAS**2
+    swap = np.array([[0, 1], [1, 0]])  # (North, East) -> (East, North)
+    return float(about[0]), float(about[1]), swap @ cov @ swap, sums["n"]
 
 
 # ------------------------------------------------------------- model image
