@@ -64,6 +64,7 @@ from .reconstruct import (
     reconstruct_rgb,
     reconstruct_subbands,
     resolving_power,
+    visibilities,
 )
 from .simulate import (
     fresnel_diffraction,
@@ -211,6 +212,7 @@ __all__ = [
     "to_radec_deg",
     "to_seconds",
     "units",
+    "visibilities",
     "viz",
     "xri_cmap",
     "xri_cmap_r",

@@ -2,7 +2,8 @@
 
 Section 1 (transforms): gridded IFFT and direct IFT (pure physics).
 Section 2 (uv): filter events + compute uv-coordinates/visibilities + taper.
-Section 3 (drivers): reconstruct() and reconstruct_subbands().
+Section 3 (drivers): visibilities() (per-photon phasors of an EventList),
+    reconstruct() and reconstruct_subbands().
 Section 4 (color): dirty beams, beam matching and reconstruct_rgb()."""
 
 from __future__ import annotations
@@ -538,7 +539,81 @@ def _phase_center_deg(center, events):
     return float(ra), float(dec)
 
 
-def reconstruct(events, 
+def visibilities(
+    events,
+    instrument,
+    coherence_R=None,
+    energy_kev=None,
+    phase_center=None,
+    attitude=None,
+):
+    """
+    Per-photon fringe phasors of an event list, referenced to a phase centre: the
+    visibilities that :func:`reconstruct` grids into an image.
+
+    Parameters:
+    ===========
+    events: EventList
+        Detected events, with energies, fringe positions, baselines and attitude.
+
+    instrument: Interferometer
+        The interferometer the events were observed with.
+
+    coherence_R: float, optional
+        Detector resolving power E/sigma_E (see :func:`resolving_power`). If given, each
+        photon is weighted by its chromatic coherence D(N); if None, all weights are 1.
+
+    energy_kev: (float, float) or (Quantity, Quantity), optional
+        Band of detected energies to keep; None keeps all events.
+
+    phase_center: (ra_deg, dec_deg) or SkyCoord, optional
+        Sky position the phases are referenced to; None uses the mean pointing.
+
+    attitude: optional
+        Attitude to use instead of the recorded pointing, as for :func:`reconstruct`.
+
+    Returns:
+    ========
+    uv: ndarray, shape (N, 2)
+        Each photon's (u, v) in wavelengths, as (North, East) components; positive
+        frequencies only, grouped by baseline.
+
+    vis: ndarray of complex, shape (N,)
+        Each photon's fringe phasor exp(-2 pi i (u, v) . (L - c)), with L the photon's
+        sky position and c the phase centre.
+
+    coh: ndarray, shape (N,)
+        Each photon's weight: its chromatic coherence D(N), or 1 without
+        ``coherence_R``.
+    """
+    stream = events.attitude_stream(attitude)
+    roll = events.roll_per_event_from(stream)
+    bore, _ = _boresight_offsets(events, stream, True, phase_center)
+    if energy_kev is not None:  # accept keV or Quantities
+        energy_kev = (float(to_kev(energy_kev[0])), float(to_kev(energy_kev[1])))
+    mask, e, p, b, r = filter_events(
+        events.energy_j, events.dety, events.baseline_id, roll, energy_kev=energy_kev
+    )
+    if e.size == 0:
+        raise ValueError("No events left after filtering.")
+    bore = None if bore is None else bore[mask]
+    if coherence_R is None:
+        uv, vis = compute_uv(e, p, b, r, instrument.baselines, boresight=bore)
+        coh = np.ones(len(vis))
+    else:
+        uv, vis, coh = compute_uv(
+            e,
+            p,
+            b,
+            r,
+            instrument.baselines,
+            boresight=bore,
+            coherence_R=float(coherence_R),
+        )
+    return uv[0::2], vis[0::2], coh[0::2]
+
+
+def reconstruct(events,
                 instrument, 
                 method="IFFT", 
                 fov_arcsec=None,

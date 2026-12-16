@@ -29,11 +29,14 @@ from importlib.resources import files
 import numpy as np
 import xrimodel as xm
 
+from .evaluate import position_from_sums, position_sums
 from .instrument import Interferometer, smooth_roll
 from .io import ARF, RMF
 from .reconstruct import reconstruct, resolving_power
+from .reconstruct import visibilities as _visibilities
 from .simulate import generate_photons, redistribute
 from .sources import XrimodelSource
+from .units import to_kev
 
 PIXEL_UAS = 15.0
 
@@ -124,6 +127,91 @@ def observe(model, exposure, fov_arcsec, total_flux=None, seed=0, setup=None,
     return {"image": image, "span": span, "uv": uv, "events": events, "photons": photons,
             "meta": meta, "fov_arcsec": fov_arcsec, "model": m, "setup": s,
             "reconstruct_kw": kw}
+
+
+def visibilities(events, setup=None, energy_kev=None, phase_center=None):
+    """
+    Per-photon fringe phasors of an event list for an instrument setup, weighted by the
+    chromatic coherence for the setup's detector at the band's median energy (see
+    :func:`xrisalis.reconstruct.visibilities`).
+
+    Parameters:
+    ===========
+    events: EventList
+        Detected events.
+
+    setup: Setup, optional
+        Instrument the events were observed with; default :func:`bundled`.
+
+    energy_kev: (float, float) or (Quantity, Quantity), optional
+        Band of detected energies to keep; None keeps all events.
+
+    phase_center: (ra_deg, dec_deg) or SkyCoord, optional
+        Sky position the phases are referenced to; None uses the mean pointing.
+
+    Returns:
+    ========
+    uv: ndarray, shape (N, 2)
+        Each photon's (u, v) in wavelengths, as (North, East) components.
+
+    vis: ndarray of complex, shape (N,)
+        Each photon's fringe phasor.
+
+    coh: ndarray, shape (N,)
+        Each photon's chromatic coherence weight.
+    """
+    s = bundled() if setup is None else setup
+    e = events.energy_kev
+    if energy_kev is not None:
+        e = e[(e > float(to_kev(energy_kev[0]))) & (e < float(to_kev(energy_kev[1])))]
+    big_r = resolving_power(s.rmf, float(np.median(e))) if e.size else None
+    return _visibilities(events, s.instrument, coherence_R=big_r, energy_kev=energy_kev,
+                         phase_center=phase_center)
+
+
+def point_position(events, setup=None, energy_kev=None, phase_center=None, n_iter=4):
+    """
+    Position of an unresolved source, measured from its photons' fringe phases without
+    making an image: the peak of the coherence-weighted dirty image. For structure much
+    smaller than the beam, this is its brightness-weighted centroid in the band.
+
+    Parameters:
+    ===========
+    events: EventList
+        Detected events.
+
+    setup: Setup, optional
+        Instrument the events were observed with; default :func:`bundled`.
+
+    energy_kev: (float, float) or (Quantity, Quantity), optional
+        Band of detected energies to use; None uses all events.
+
+    phase_center: (ra_deg, dec_deg) or SkyCoord, optional
+        Sky position offsets are measured from; None uses the mean pointing.
+
+    n_iter: int, optional
+        Number of refinement steps; default 4.
+
+    Returns:
+    ========
+    east: float
+        Offset East of the phase centre, in uas.
+
+    north: float
+        Offset North of the phase centre, in uas.
+
+    cov: ndarray, shape (2, 2)
+        Covariance of (east, north) in uas^2, estimated from the photons' phase scatter.
+
+    n: int
+        Number of photons used.
+    """
+    uv, vis, coh = visibilities(events, setup, energy_kev, phase_center)
+    about = (0.0, 0.0)
+    for _ in range(n_iter):
+        east, north, cov, n = position_from_sums(position_sums(uv, vis, coh, about))
+        about = (east, north)
+    return east, north, cov, n
 
 
 def total_spectrum(model, edges=None):
@@ -256,6 +344,22 @@ def show(ax, obs, unit=1.0, lim=None, gamma=0.5, label=None, cmap="magma"):
     return im
 
 
-__all__ = ["PIXEL_UAS", "Setup", "bundled", "dirty_beam", "model_image", "observe", "on_grid",
-           "pixel_rates", "pixels", "point_source_like", "predicted", "scaled", "show", "subset",
-           "total_spectrum"]
+__all__ = [
+    "PIXEL_UAS",
+    "Setup",
+    "bundled",
+    "dirty_beam",
+    "model_image",
+    "observe",
+    "on_grid",
+    "pixel_rates",
+    "pixels",
+    "point_position",
+    "point_source_like",
+    "predicted",
+    "scaled",
+    "show",
+    "subset",
+    "total_spectrum",
+    "visibilities",
+]
