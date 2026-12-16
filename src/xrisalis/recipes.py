@@ -29,7 +29,8 @@ from importlib.resources import files
 import numpy as np
 import xrimodel as xm
 
-from .evaluate import position_from_sums, position_sums
+from .config import RAD2UAS
+from .evaluate import fit_position
 from .instrument import Interferometer, smooth_roll
 from .io import ARF, RMF
 from .reconstruct import reconstruct, resolving_power
@@ -169,11 +170,22 @@ def visibilities(events, setup=None, energy_kev=None, phase_center=None):
                          phase_center=phase_center)
 
 
-def point_position(events, setup=None, energy_kev=None, phase_center=None, n_iter=4):
+def point_position(
+    events,
+    setup=None,
+    energy_kev=None,
+    phase_center=None,
+    start=None,
+    search_uas=None,
+    tol=0.01,
+    max_iter=20,
+):
     """
     Position of an unresolved source, measured from its photons' fringe phases without
     making an image: the peak of the coherence-weighted dirty image. For structure much
-    smaller than the beam, this is its brightness-weighted centroid in the band.
+    smaller than the beam, this is its brightness-weighted centroid in the band. Finds
+    the source anywhere in the search field (see
+    :func:`xrisalis.evaluate.fit_position`).
 
     Parameters:
     ===========
@@ -189,8 +201,19 @@ def point_position(events, setup=None, energy_kev=None, phase_center=None, n_ite
     phase_center: (ra_deg, dec_deg) or SkyCoord, optional
         Sky position offsets are measured from; None uses the mean pointing.
 
-    n_iter: int, optional
-        Number of refinement steps; default 4.
+    start: (float, float), optional
+        Approximate offset (East, North) of the source in uas; None searches for it.
+
+    search_uas: float, optional
+        Half-width of the field searched for the source, in uas; default the events'
+        field of view, at most 32 times the finest fringe period.
+
+    tol: float, optional
+        Convergence tolerance, as a fraction of the position uncertainty; default
+        0.01.
+
+    max_iter: int, optional
+        Largest number of refinement steps; default 20.
 
     Returns:
     ========
@@ -207,11 +230,11 @@ def point_position(events, setup=None, energy_kev=None, phase_center=None, n_ite
         Number of photons used.
     """
     uv, vis, coh = visibilities(events, setup, energy_kev, phase_center)
-    about = (0.0, 0.0)
-    for _ in range(n_iter):
-        east, north, cov, n = position_from_sums(position_sums(uv, vis, coh, about))
-        about = (east, north)
-    return east, north, cov, n
+    fov = getattr(events, "fov", None)
+    if search_uas is None and fov is not None and np.isfinite(fov):
+        period = RAD2UAS / np.hypot(uv[:, 0], uv[:, 1]).max()
+        search_uas = min(fov * RAD2UAS, 32 * period)
+    return fit_position(uv, vis, coh, start, search_uas, tol, max_iter)
 
 
 def total_spectrum(model, edges=None):
