@@ -73,6 +73,10 @@ def sample_detector_positions(
 ):
     """Accept-reject sample detector y-positions [m] for photons in one baseline.
 
+    The reference sampler, and the one with the diagnostic switches below;
+    :meth:`SlattedMirrorBaseline.sample_dety` uses the faster, equivalent
+    :func:`sample_detector_positions_icdf`.
+
     Parameters
     ----------
     baseline : Baseline
@@ -153,9 +157,10 @@ def sample_detector_positions(
         )
 
         fringe_spacing = wavelengths / baseline.beam_angle
-        num_fringes = np.ceil(
-            (width_box[1] - width_box[0]) * baseline.num_pairs / fringe_spacing
-        )
+        # fringes across the comb, plus a margin of two so the fringe centred
+        # just beyond either edge is still proposed (width_box already spans
+        # all num_pairs slats)
+        num_fringes = np.ceil((width_box[1] - width_box[0]) / fringe_spacing) + 2
 
         off_set_fringes = -(baseline.D * np.sin(thetas)) / (
             2 * np.sin(baseline.beam_angle / 2)
@@ -231,6 +236,102 @@ def sample_detector_positions(
         y_pos[indices] = np.nan  # caller vignettes NaNs
         slat_ids[indices] = -1
 
+    return (y_pos, slat_ids) if return_slat else y_pos
+
+
+# Envelope quantile tables for sample_detector_positions_icdf: one per slit
+# (W, L), rows on a fixed grid in ln(wavelength), filled on first use.
+_ENVELOPE_DLN = 2.5e-4  # row step in ln(wavelength)
+_ENVELOPE_NL = 4097  # points across the slit for each row's CDF
+_ENVELOPE_NQ = 4097  # quantiles per row
+_ENVELOPE_TABLES = {}
+
+
+def _envelope_quantiles(baseline, rows):
+    """Quantile table of the slit's Fresnel envelope for wavelength ``rows``.
+
+    Returns ``(rows_held, quant)``: the sorted row indices held for this slit
+    and their quantiles ``(len(rows_held), _ENVELOPE_NQ)`` of the local
+    (within-slat) position [m]. Missing rows are computed and kept.
+    """
+    entry = _ENVELOPE_TABLES.setdefault(
+        (baseline.W, baseline.L),
+        [np.empty(0, np.int64), np.empty((0, _ENVELOPE_NQ))],
+    )
+    missing = np.setdiff1d(np.unique(rows), entry[0])
+    if missing.size:
+        local = np.linspace(-baseline.W / 2, baseline.W / 2, _ENVELOPE_NL)
+        u = np.linspace(0.0, 1.0, _ENVELOPE_NQ)
+        new = np.empty((missing.size, _ENVELOPE_NQ))
+        for i, r in enumerate(missing):
+            lam = np.exp((r + 0.5) * _ENVELOPE_DLN)
+            env = fresnel_diffraction(lam, baseline, y_pos=local)[0]
+            cdf = np.concatenate([[0.0], np.cumsum(0.5 * (env[1:] + env[:-1]))])
+            new[i] = np.interp(u, cdf / cdf[-1], local)
+        held = np.concatenate([entry[0], missing])
+        order = np.argsort(held)
+        entry[0] = held[order]
+        entry[1] = np.vstack([entry[1], new])[order]
+    return entry[0], entry[1]
+
+
+def sample_detector_positions_icdf(
+    baseline, energies_j, thetas, rng=None, return_slat=False, max_iter=200
+):
+    """Detector y-positions [m] for photons in one slatted-mirror baseline.
+
+    Samples the same density as :func:`sample_detector_positions`,
+
+        p(y) ~ E(local(y); lambda) * [1 + cos(2 pi (y - y_0) / dy)]
+
+    on the slats (0 in the gaps), with ``E`` the slit's Fresnel envelope,
+    ``dy = lambda / beam_angle`` and ``y_0`` the white-light fringe
+    (:meth:`Baseline.fringe_offset`). Every slat has the same envelope, so:
+    pick a slat uniformly, draw the local position from the envelope's
+    quantile table for the photon's wavelength, and keep the photon with
+    probability ``[1 + cos(...)] / 2``. Half the proposals are kept whatever
+    the envelope, and no Fresnel integral is evaluated per photon.
+
+    The tables are built per slit on first use (a fixed grid in
+    ln(wavelength), step ``_ENVELOPE_DLN``) and reused across calls. Photons
+    beyond the field of view should be removed first, as
+    :func:`redistribute` does; any still unplaced after ``max_iter`` rounds
+    (each keeps half on average) get ``NaN`` and slat ``-1``.
+
+    Returns ``y_pos`` [m], or ``(y_pos, slat_id)`` if ``return_slat``.
+    """
+    rng = np.random.default_rng() if rng is None else rng
+    thetas = np.asarray(thetas, dtype=float)
+    lam = H * C / np.ravel(np.asarray(energies_j, dtype=float))
+    n = lam.size
+    y_pos = np.full(n, np.nan)
+    slat_ids = np.full(n, -1, dtype=np.int32)
+    if n == 0:
+        return (y_pos, slat_ids) if return_slat else y_pos
+    N, p_det = baseline.num_pairs, baseline.slat_pitch
+    rows = np.floor(np.log(lam) / _ENVELOPE_DLN).astype(np.int64)
+    held, quant = _envelope_quantiles(baseline, rows)
+    base_row = np.searchsorted(held, rows) * _ENVELOPE_NQ
+    quant = quant.ravel()
+    spacing = baseline.fringe_spacing(lam)
+    y0 = baseline.fringe_offset(thetas)
+    todo = np.arange(n)
+    for _ in range(max_iter):
+        if todo.size == 0:
+            break
+        m = todo.size
+        k = rng.integers(0, N, size=m)
+        x = rng.uniform(0.0, 1.0, size=m) * (_ENVELOPE_NQ - 1)
+        i = np.minimum(x.astype(np.int64), _ENVELOPE_NQ - 2)
+        j = base_row[todo] + i
+        local = quant[j] + (x - i) * (quant[j + 1] - quant[j])
+        y = (k - (N - 1) / 2.0) * p_det + local - baseline.L * thetas[todo]
+        keep = rng.uniform(0.0, 2.0, size=m) <= 1.0 + np.cos(
+            2 * np.pi * (y - y0[todo]) / spacing[todo]
+        )
+        y_pos[todo[keep]] = y[keep]
+        slat_ids[todo[keep]] = k[keep]
+        todo = todo[~keep]
     return (y_pos, slat_ids) if return_slat else y_pos
 
 
@@ -670,6 +771,8 @@ def redistribute_rmf(true_energy_kev, rmf, rng=None, chunk=50_000):
         Provides ``energ_lo/energ_hi`` (energy bins), ``matrix`` (nE x nChan,
         full-width rows starting at channel 0) and channel energy bounds.
     rng : np.random.Generator
+    chunk : int
+        Unused; kept for compatibility (the lookup needs no chunking).
 
     Returns
     -------
@@ -690,14 +793,13 @@ def redistribute_rmf(true_energy_kev, rmf, rng=None, chunk=50_000):
     safe = np.where(row_sums > 0, row_sums, 1.0)
     cdf = np.cumsum(np.clip(rmf.matrix, 0, None), axis=1) / safe  # (nE, nChan)
 
-    pi = np.empty(bin_idx.size, dtype=np.int32)
-    for s in range(0, bin_idx.size, chunk):
-        b = bin_idx[s : s + chunk]
-        u = rng.uniform(0, 1, b.size)[:, None]
-        # inverse-CDF: channel = number of cdf entries below u
-        pi[s : s + chunk] = (u > cdf[b]).sum(axis=1)
-
-    pi = np.clip(pi, 0, rmf.channel.size - 1)
+    # inverse-CDF: channel = number of row entries with cdf < u. All rows are
+    # searched as one monotone array, row r's CDF plus r; the same draws give
+    # the same channels as comparing u with every channel of the row.
+    flat = (cdf + np.arange(cdf.shape[0])[:, None]).ravel()
+    u = rng.uniform(0, 1, bin_idx.size)
+    pi = np.searchsorted(flat, bin_idx + u, side="left") - bin_idx * cdf.shape[1]
+    pi = np.clip(pi, 0, rmf.channel.size - 1).astype(np.int32)
     detected_kev = rmf.channel_energy[pi]
     return pi, detected_kev, valid
 
