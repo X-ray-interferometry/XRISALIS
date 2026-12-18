@@ -298,9 +298,21 @@ class EventList:
         return arr
 
     def _attitude_per_event(self, stream):
-        """Attitude ``(N, 3)`` per event, interpolated at the event times."""
+        """Attitude ``(N, 3)`` per event, interpolated at the event times.
+
+        The last result is kept, keyed on the stream, times and time step
+        (by identity), so the roll and boresight lookups of one
+        reconstruction interpolate once. Treat the returned array as
+        read-only.
+        """
         from .pointing import attitude_at
-        return attitude_at(stream, self.time_step, self.time)
+        key = (stream, self.time, self.time_step)
+        cached = self.__dict__.get("_attitude_cache")
+        if cached is not None and all(a is b for a, b in zip(cached[0], key)):
+            return cached[1]
+        att = attitude_at(stream, self.time_step, self.time)
+        self.__dict__["_attitude_cache"] = (key, att)
+        return att
 
     def roll_per_event_from(self, attitude=None):
         """Roll [rad] per event from ``attitude`` (see :meth:`attitude_stream`),
@@ -564,6 +576,10 @@ class ARF:
     energ_hi: np.ndarray  # [keV]
     total: np.ndarray  # total effective area [cm^2]
     per_baseline: list  # list of (D_meters, specresp[cm^2])
+    # optional chance, per energy bin (the RMF's rows), that a collected photon is
+    # detected in a band; photon generation then draws only those (see
+    # xrisalis.simulate.band_arf)
+    detect_prob: np.ndarray = None
 
     @property
     def energy_mid(self):
@@ -576,6 +592,30 @@ class ARF:
     @property
     def n_baselines(self):
         return len(self.per_baseline)
+
+    def detect_prob_at(self, energy_kev):
+        """
+        Detection probability :attr:`detect_prob` at each photon energy, looked up
+        in the bin :func:`xrisalis.simulate.redistribute_rmf` puts the photon in.
+
+        Parameters:
+        ===========
+        energy_kev: array_like
+            True photon energies [keV].
+
+        Returns:
+        ========
+        p: ndarray or None
+            Probability per energy (zero outside the bins); None when the ARF has
+            no :attr:`detect_prob`.
+        """
+        if self.detect_prob is None:
+            return None
+        e = np.asarray(energy_kev, float)
+        row = np.searchsorted(self.energ_hi, e)
+        ok = (row < self.energ_hi.size) & (e >= self.energ_lo[0])
+        p = np.asarray(self.detect_prob, float)
+        return np.where(ok, p[np.minimum(row, p.size - 1)], 0.0)
 
     @classmethod
     def read(cls, path):

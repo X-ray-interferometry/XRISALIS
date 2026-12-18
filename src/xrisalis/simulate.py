@@ -73,6 +73,10 @@ def sample_detector_positions(
 ):
     """Accept-reject sample detector y-positions [m] for photons in one baseline.
 
+    The reference sampler, and the one with the diagnostic switches below;
+    :meth:`SlattedMirrorBaseline.sample_dety` uses the faster, equivalent
+    :func:`sample_detector_positions_icdf`.
+
     Parameters
     ----------
     baseline : Baseline
@@ -153,9 +157,10 @@ def sample_detector_positions(
         )
 
         fringe_spacing = wavelengths / baseline.beam_angle
-        num_fringes = np.ceil(
-            (width_box[1] - width_box[0]) * baseline.num_pairs / fringe_spacing
-        )
+        # fringes across the comb, plus a margin of two so the fringe centred
+        # just beyond either edge is still proposed (width_box already spans
+        # all num_pairs slats)
+        num_fringes = np.ceil((width_box[1] - width_box[0]) / fringe_spacing) + 2
 
         off_set_fringes = -(baseline.D * np.sin(thetas)) / (
             2 * np.sin(baseline.beam_angle / 2)
@@ -231,6 +236,102 @@ def sample_detector_positions(
         y_pos[indices] = np.nan  # caller vignettes NaNs
         slat_ids[indices] = -1
 
+    return (y_pos, slat_ids) if return_slat else y_pos
+
+
+# Envelope quantile tables for sample_detector_positions_icdf: one per slit
+# (W, L), rows on a fixed grid in ln(wavelength), filled on first use.
+_ENVELOPE_DLN = 2.5e-4  # row step in ln(wavelength)
+_ENVELOPE_NL = 4097  # points across the slit for each row's CDF
+_ENVELOPE_NQ = 4097  # quantiles per row
+_ENVELOPE_TABLES = {}
+
+
+def _envelope_quantiles(baseline, rows):
+    """Quantile table of the slit's Fresnel envelope for wavelength ``rows``.
+
+    Returns ``(rows_held, quant)``: the sorted row indices held for this slit
+    and their quantiles ``(len(rows_held), _ENVELOPE_NQ)`` of the local
+    (within-slat) position [m]. Missing rows are computed and kept.
+    """
+    entry = _ENVELOPE_TABLES.setdefault(
+        (baseline.W, baseline.L),
+        [np.empty(0, np.int64), np.empty((0, _ENVELOPE_NQ))],
+    )
+    missing = np.setdiff1d(np.unique(rows), entry[0])
+    if missing.size:
+        local = np.linspace(-baseline.W / 2, baseline.W / 2, _ENVELOPE_NL)
+        u = np.linspace(0.0, 1.0, _ENVELOPE_NQ)
+        new = np.empty((missing.size, _ENVELOPE_NQ))
+        for i, r in enumerate(missing):
+            lam = np.exp((r + 0.5) * _ENVELOPE_DLN)
+            env = fresnel_diffraction(lam, baseline, y_pos=local)[0]
+            cdf = np.concatenate([[0.0], np.cumsum(0.5 * (env[1:] + env[:-1]))])
+            new[i] = np.interp(u, cdf / cdf[-1], local)
+        held = np.concatenate([entry[0], missing])
+        order = np.argsort(held)
+        entry[0] = held[order]
+        entry[1] = np.vstack([entry[1], new])[order]
+    return entry[0], entry[1]
+
+
+def sample_detector_positions_icdf(
+    baseline, energies_j, thetas, rng=None, return_slat=False, max_iter=200
+):
+    """Detector y-positions [m] for photons in one slatted-mirror baseline.
+
+    Samples the same density as :func:`sample_detector_positions`,
+
+        p(y) ~ E(local(y); lambda) * [1 + cos(2 pi (y - y_0) / dy)]
+
+    on the slats (0 in the gaps), with ``E`` the slit's Fresnel envelope,
+    ``dy = lambda / beam_angle`` and ``y_0`` the white-light fringe
+    (:meth:`Baseline.fringe_offset`). Every slat has the same envelope, so:
+    pick a slat uniformly, draw the local position from the envelope's
+    quantile table for the photon's wavelength, and keep the photon with
+    probability ``[1 + cos(...)] / 2``. Half the proposals are kept whatever
+    the envelope, and no Fresnel integral is evaluated per photon.
+
+    The tables are built per slit on first use (a fixed grid in
+    ln(wavelength), step ``_ENVELOPE_DLN``) and reused across calls. Photons
+    beyond the field of view should be removed first, as
+    :func:`redistribute` does; any still unplaced after ``max_iter`` rounds
+    (each keeps half on average) get ``NaN`` and slat ``-1``.
+
+    Returns ``y_pos`` [m], or ``(y_pos, slat_id)`` if ``return_slat``.
+    """
+    rng = np.random.default_rng() if rng is None else rng
+    thetas = np.asarray(thetas, dtype=float)
+    lam = H * C / np.ravel(np.asarray(energies_j, dtype=float))
+    n = lam.size
+    y_pos = np.full(n, np.nan)
+    slat_ids = np.full(n, -1, dtype=np.int32)
+    if n == 0:
+        return (y_pos, slat_ids) if return_slat else y_pos
+    N, p_det = baseline.num_pairs, baseline.slat_pitch
+    rows = np.floor(np.log(lam) / _ENVELOPE_DLN).astype(np.int64)
+    held, quant = _envelope_quantiles(baseline, rows)
+    base_row = np.searchsorted(held, rows) * _ENVELOPE_NQ
+    quant = quant.ravel()
+    spacing = baseline.fringe_spacing(lam)
+    y0 = baseline.fringe_offset(thetas)
+    todo = np.arange(n)
+    for _ in range(max_iter):
+        if todo.size == 0:
+            break
+        m = todo.size
+        k = rng.integers(0, N, size=m)
+        x = rng.uniform(0.0, 1.0, size=m) * (_ENVELOPE_NQ - 1)
+        i = np.minimum(x.astype(np.int64), _ENVELOPE_NQ - 2)
+        j = base_row[todo] + i
+        local = quant[j] + (x - i) * (quant[j + 1] - quant[j])
+        y = (k - (N - 1) / 2.0) * p_det + local - baseline.L * thetas[todo]
+        keep = rng.uniform(0.0, 2.0, size=m) <= 1.0 + np.cos(
+            2 * np.pi * (y - y0[todo]) / spacing[todo]
+        )
+        y_pos[todo[keep]] = y[keep]
+        slat_ids[todo[keep]] = k[keep]
+        todo = todo[~keep]
     return (y_pos, slat_ids) if return_slat else y_pos
 
 
@@ -443,6 +544,7 @@ def sample_photons(
     exposure,
     rng=None,
     lightcurve=None,
+    detect_prob=None,
 ):
     """Pure-NumPy photon sampler.
 
@@ -461,6 +563,9 @@ def sample_photons(
     rng : np.random.Generator
     lightcurve : callable, optional
         rate(t) for source variability; None = steady state.
+    detect_prob : callable, optional
+        Probability ``p(E)`` that a photon is detected in a band; photons are
+        drawn on the area times it (see :func:`band_arf`).
 
     Returns
     -------
@@ -476,6 +581,8 @@ def sample_photons(
             src_e = np.asarray(src_e, float)
             # ARF effective area interpolated onto the source energy grid
             resp_interp = np.interp(src_e, emid_arf, resp, left=0.0, right=0.0)
+            if detect_prob is not None:
+                resp_interp = resp_interp * detect_prob(src_e)
             # integrate over each bin of the SOURCE's own energy grid (not the
             # ARF grid, which need not match the spectrum's sampling)
             binw = np.gradient(src_e) if src_e.size > 1 else np.array([1.0])
@@ -532,6 +639,8 @@ def sample_photons_components(arf, components, exposure, rng=None):
             F = np.asarray(comp.fluxdensity, float)
             binw = np.gradient(E) if E.size > 1 else np.array([1.0])
             resp_i = np.interp(E, emid, resp, left=0.0, right=0.0)
+            if arf.detect_prob is not None:
+                resp_i = resp_i * arf.detect_prob_at(E)
             expected = F * resp_i * binw * exposure
             counts = rng.poisson(np.clip(expected, 0, None))
             if counts.sum() == 0:
@@ -641,6 +750,7 @@ def generate_photons(source, arf, exposure, rng=None, lightcurve=None,
             exposure,
             rng=rng,
             lightcurve=lightcurve,
+            detect_prob=None if arf.detect_prob is None else arf.detect_prob_at,
         )
     return PhotonList(
         time=d["time"], 
@@ -660,7 +770,143 @@ def generate_photons(source, arf, exposure, rng=None, lightcurve=None,
 # ==========================================================================
 
 
-def redistribute_rmf(true_energy_kev, rmf, rng=None, chunk=50_000):
+def _rmf_cdf(rmf):
+    """Per-row channel CDF ``(nE, nChan)`` that :func:`redistribute_rmf` inverts."""
+    row_sums = rmf.matrix.sum(axis=1, keepdims=True)
+    safe = np.where(row_sums > 0, row_sums, 1.0)
+    return np.cumsum(np.clip(rmf.matrix, 0, None), axis=1) / safe
+
+
+def channel_probability(rmf):
+    """
+    Probability of each detector channel for a photon in each RMF energy row,
+    exactly as :func:`redistribute_rmf` draws channels.
+
+    Parameters:
+    ===========
+    rmf: RMF
+        Response whose rows are the true-energy bins and columns the channels.
+
+    Returns:
+    ========
+    prob: (nE, nChan) ndarray
+        ``prob[r, c]``: chance that a photon in energy row ``r`` is given channel
+        ``c``. Each row sums to one.
+    """
+    cdf = _rmf_cdf(rmf)
+    n_e, n_col = cdf.shape
+    n_chan = rmf.channel.size
+    # channel c is drawn for u in (cdf[c-1], cdf[c]]; u >= every cdf entry gives
+    # the last column, and columns beyond the channel list fold onto the last
+    edges = np.concatenate(
+        [np.zeros((n_e, 1)), np.minimum(cdf[:, :-1], 1.0), np.ones((n_e, 1))], axis=1
+    )
+    prob = np.diff(edges, axis=1)
+    if n_col > n_chan:
+        prob[:, n_chan - 1] += prob[:, n_chan:].sum(axis=1)
+        prob = prob[:, :n_chan]
+    return prob
+
+
+def band_channels(rmf, band_kev, margin_kev=1e-6):
+    """
+    Channels whose energy lies in a detected-energy band, widened by a margin so
+    that they include every channel any band rule keeps (open, half-open or
+    closed, after rounding).
+
+    Parameters:
+    ===========
+    rmf: RMF
+        Response giving the channel energies.
+
+    band_kev: (float, float)
+        Detected-energy band [keV].
+
+    margin_kev: float
+        Widening on each side [keV]; far below the channel width.
+
+    Returns:
+    ========
+    mask: (nChan,) bool ndarray
+        True for the channels kept.
+    """
+    lo, hi = float(band_kev[0]), float(band_kev[1])
+    ce = rmf.channel_energy
+    return (ce >= lo - margin_kev) & (ce <= hi + margin_kev)
+
+
+def detection_probability(rmf, channels):
+    """
+    Chance that a photon in each RMF energy row is detected in a set of channels.
+
+    Parameters:
+    ===========
+    rmf: RMF
+        Detector response.
+
+    channels: (nChan,) bool ndarray or (float, float)
+        Channels counted as detected, or a band [keV] given to
+        :func:`band_channels`.
+
+    Returns:
+    ========
+    p: (nE,) ndarray
+        Detection probability per energy row.
+    """
+    channels = np.asarray(channels)
+    if channels.dtype != bool:
+        channels = band_channels(rmf, channels)
+    return channel_probability(rmf)[:, channels].sum(axis=1)
+
+
+def band_arf(arf, rmf, band_kev):
+    """
+    The ARF with the chance of detection in a band attached (``detect_prob``, per
+    energy bin): generating photons with it draws only the photons the detector
+    puts in the band, an exact Poisson thinning of the photons the full ARF
+    collects. Each sampler multiplies the area it uses at a photon's energy by
+    the probability of that energy's RMF row.
+
+    Pass the same band to :func:`redistribute` (``band_kev``), which then gives
+    each photon a channel drawn from the RMF row restricted to the band. The
+    channels kept are :func:`band_channels`, slightly wider than the band, so
+    filter on detected energy afterwards as before.
+
+    Parameters:
+    ===========
+    arf: ARF
+        Full ancillary response, on the same energy bins as ``rmf``.
+
+    rmf: RMF
+        Detector response.
+
+    band_kev: (float, float)
+        Detected-energy band [keV].
+
+    Returns:
+    ========
+    arf_band: ARF
+        The same areas, with ``detect_prob`` set.
+    """
+    from .io import ARF
+
+    if arf.energ_lo.shape != rmf.energ_lo.shape or not (
+        np.allclose(arf.energ_lo, rmf.energ_lo, rtol=1e-9, atol=0)
+        and np.allclose(arf.energ_hi, rmf.energ_hi, rtol=1e-9, atol=0)
+    ):
+        raise ValueError("band_arf needs the ARF and RMF on the same energy bins")
+    if arf.detect_prob is not None:
+        raise ValueError("the ARF is already restricted to a band")
+    return ARF(
+        energ_lo=arf.energ_lo,
+        energ_hi=arf.energ_hi,
+        total=arf.total,
+        per_baseline=arf.per_baseline,
+        detect_prob=detection_probability(rmf, band_kev),
+    )
+
+
+def redistribute_rmf(true_energy_kev, rmf, rng=None, chunk=50_000, band_kev=None):
     """Vectorized RMF redistribution.
 
     Parameters
@@ -670,6 +916,13 @@ def redistribute_rmf(true_energy_kev, rmf, rng=None, chunk=50_000):
         Provides ``energ_lo/energ_hi`` (energy bins), ``matrix`` (nE x nChan,
         full-width rows starting at channel 0) and channel energy bounds.
     rng : np.random.Generator
+    chunk : int
+        Unused; kept for compatibility (the lookup needs no chunking).
+    band_kev : (float, float), optional
+        Draw each channel conditional on landing in :func:`band_channels` of this
+        band, for photons generated with :func:`band_arf` (which already
+        thinned them by the detection probability). Photons whose row cannot
+        reach the band are marked invalid.
 
     Returns
     -------
@@ -683,23 +936,40 @@ def redistribute_rmf(true_energy_kev, rmf, rng=None, chunk=50_000):
     # RMF energy bin per photon
     bin_idx = np.searchsorted(rmf.energ_hi, e)
     valid = (bin_idx < rmf.energ_lo.size) & (e >= rmf.energ_lo[0])
+    if band_kev is not None:
+        return _redistribute_rmf_band(bin_idx, valid, rmf, rng, band_kev)
     bin_idx = bin_idx[valid]
 
     # per-energy-row channel CDF (full-width rows: channel index == column index)
-    row_sums = rmf.matrix.sum(axis=1, keepdims=True)
-    safe = np.where(row_sums > 0, row_sums, 1.0)
-    cdf = np.cumsum(np.clip(rmf.matrix, 0, None), axis=1) / safe  # (nE, nChan)
+    cdf = _rmf_cdf(rmf)  # (nE, nChan)
 
-    pi = np.empty(bin_idx.size, dtype=np.int32)
-    for s in range(0, bin_idx.size, chunk):
-        b = bin_idx[s : s + chunk]
-        u = rng.uniform(0, 1, b.size)[:, None]
-        # inverse-CDF: channel = number of cdf entries below u
-        pi[s : s + chunk] = (u > cdf[b]).sum(axis=1)
-
-    pi = np.clip(pi, 0, rmf.channel.size - 1)
+    # inverse-CDF: channel = number of row entries with cdf < u. All rows are
+    # searched as one monotone array, row r's CDF plus r; the same draws give
+    # the same channels as comparing u with every channel of the row.
+    flat = (cdf + np.arange(cdf.shape[0])[:, None]).ravel()
+    u = rng.uniform(0, 1, bin_idx.size)
+    pi = np.searchsorted(flat, bin_idx + u, side="left") - bin_idx * cdf.shape[1]
+    pi = np.clip(pi, 0, rmf.channel.size - 1).astype(np.int32)
     detected_kev = rmf.channel_energy[pi]
     return pi, detected_kev, valid
+
+
+def _redistribute_rmf_band(bin_idx, valid, rmf, rng, band_kev):
+    """:func:`redistribute_rmf` with each channel drawn conditional on the band."""
+    keep = band_channels(rmf, band_kev)
+    chans = np.flatnonzero(keep)
+    prob = channel_probability(rmf)[:, keep]  # (nE, k)
+    p_row = prob.sum(axis=1)
+    rows = np.where(valid, bin_idx, 0)
+    valid = valid & (p_row[rows] > 0)
+    bin_idx = bin_idx[valid]
+    cdf = np.cumsum(prob, axis=1) / np.where(p_row > 0, p_row, 1.0)[:, None]
+    # one search over all rows, row r's CDF plus r (as in redistribute_rmf)
+    flat = (cdf + np.arange(cdf.shape[0])[:, None]).ravel()
+    u = rng.uniform(0, 1, bin_idx.size)
+    j = np.searchsorted(flat, bin_idx + u, side="left") - bin_idx * chans.size
+    pi = chans[np.clip(j, 0, chans.size - 1)].astype(np.int32)
+    return pi, rmf.channel_energy[pi], valid
 
 
 def simulate_positions(baseline_id, energy_j, theta, baselines, rng=None):
@@ -720,7 +990,8 @@ def simulate_positions(baseline_id, energy_j, theta, baselines, rng=None):
 
 
 def redistribute(
-    photons, instrument, rmf, rng=None, seed=None, readout=None, pointing=None
+    photons, instrument, rmf, rng=None, seed=None, readout=None, pointing=None,
+    band_kev=None,
 ):
     """High-level redistribute stage: -> :class:`~xrisalis.io.EventList`.
 
@@ -735,6 +1006,12 @@ def redistribute(
     The boresight ``(pitch, yaw)`` are tangent-plane offsets (North, East) from
     the photons' nominal pointing ``(ra_pnt, dec_pnt)``; the target itself is set
     in :func:`generate_photons`.
+
+    ``band_kev`` is for photons generated with :func:`band_arf` for that band:
+    each gets a channel drawn from its RMF row restricted to the band's
+    channels (:func:`band_channels`). Together they give the same events in the
+    band as the full ARF and an unrestricted RMF draw, without simulating the
+    photons that land outside it. Do not pass it for photons from the full ARF.
     """
     if rng is None:
         rng = np.random.default_rng(seed)
@@ -749,7 +1026,8 @@ def redistribute(
     theta, theta_perp = off_axis_angles_2d(att, None, photons.loc_rad)
 
     # 1) RMF energy redistribution (vectorized)
-    pi, detected_kev, valid = redistribute_rmf(photons.energy_kev, rmf, rng=rng)
+    pi, detected_kev, valid = redistribute_rmf(photons.energy_kev, rmf, rng=rng,
+                                               band_kev=band_kev)
 
     # keep only photons that survived the RMF energy range
     bidx = photons.baseline_id[valid]

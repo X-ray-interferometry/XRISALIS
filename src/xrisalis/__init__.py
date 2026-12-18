@@ -67,6 +67,10 @@ from .reconstruct import (
     visibilities,
 )
 from .simulate import (
+    band_arf,
+    band_channels,
+    channel_probability,
+    detection_probability,
     fresnel_diffraction,
     generate_photons,
     off_axis_angles,
@@ -74,6 +78,7 @@ from .simulate import (
     redistribute,
     redistribute_rmf,
     sample_detector_positions,
+    sample_detector_positions_icdf,
     sample_detz_positions,
     sample_photons,
     simulate_detz,
@@ -111,6 +116,10 @@ from .units import to_arcsec, to_deg, to_kev, to_rad, to_radec_deg, to_seconds
 
 __all__ = [
     "ARF",
+    "band_arf",
+    "band_channels",
+    "channel_probability",
+    "detection_probability",
     "RMF",
     "Baseline",
     "SlattedMirrorBaseline",
@@ -190,6 +199,7 @@ __all__ = [
     "resolve_reference",
     "resolving_power",
     "sample_detector_positions",
+    "sample_detector_positions_icdf",
     "sample_detz_positions",
     "sample_photons",
     "simulate_detz",

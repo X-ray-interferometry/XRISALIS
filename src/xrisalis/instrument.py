@@ -108,7 +108,8 @@ class SlattedMirrorBaseline(Baseline):
     default W, a contiguous comb) tile the detector into a comb of single-slit
     Fresnel envelopes, each filled by the global two-beam fringe of spacing
     ``lambda/beam_angle``; ``slat_pitch > W`` opens dark gaps. Sampled by
-    :func:`xrisalis.simulate.sample_detector_positions`.
+    :func:`xrisalis.simulate.sample_detector_positions_icdf` (the accept-reject
+    :func:`xrisalis.simulate.sample_detector_positions` is the reference).
 
     Exactly one of each geometry pair must be supplied so the rest can be
     derived (D<->F, W<->L via beam_angle). Units are SI except ``W``, given in
@@ -186,9 +187,9 @@ class SlattedMirrorBaseline(Baseline):
         return self.W * self.num_pairs
 
     def sample_dety(self, energies_j, thetas, rng):
-        from .simulate import sample_detector_positions
-        return sample_detector_positions(self, energies_j, thetas, rng=rng,
-                                         return_slat=True)
+        from .simulate import sample_detector_positions_icdf
+        return sample_detector_positions_icdf(self, energies_j, thetas, rng=rng,
+                                              return_slat=True)
 
     def _diffraction_fov(self, lam):
         return lam / self.W

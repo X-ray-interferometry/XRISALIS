@@ -857,9 +857,14 @@ class XrimodelSource(SourceModel):
     def sample_arf(self, arf, exposure, rng=None):
         """Photons over ``[0, exposure]`` s, assigned to baselines by the ARF.
 
-        Photons are sampled on the maximum total effective area ``A_max``; each
-        is then kept on baseline ``i`` with probability ``A_i(E) / A_max`` (or
-        dropped), which is exact Poisson thinning. Energies are continuous.
+        xrimodel draws the photons the total effective area ``A_total(E)`` collects
+        (an ``xm.EffectiveArea``); each then goes to baseline ``i`` with probability
+        ``A_i(E) / A_total(E)``. With an xrimodel too old for that, photons are drawn
+        on the peak total area ``A_max`` and kept on baseline ``i`` with probability
+        ``A_i(E) / A_max`` (or dropped). Both are exact Poisson thinning. An ARF from
+        :func:`xrisalis.simulate.band_arf` multiplies every area by its per-bin
+        detection probability (constant on a bin, as the areas are). Energies are
+        continuous; photons are not ordered in time.
         Returns the same dict as :func:`xrisalis.simulate.sample_photons`, with
         ``src_id`` the layer index (names in :attr:`layer_names`).
         """
@@ -868,13 +873,28 @@ class XrimodelSource(SourceModel):
         rng = np.random.default_rng() if rng is None else rng
         lo, hi = np.asarray(arf.energ_lo, float), np.asarray(arf.energ_hi, float)
         areas = np.array([np.asarray(resp, float) for _, resp in arf.per_baseline])
-        a_max = float(areas.sum(axis=0).max())
-        ph = xm.sample_photons(self.model, 0.0, float(exposure), area=a_max, rng=rng)
+        if getattr(arf, "detect_prob", None) is not None:  # see simulate.band_arf
+            areas = areas * np.asarray(arf.detect_prob, float)[None, :]
+        total = areas.sum(axis=0)
+        if hasattr(xm, "EffectiveArea"):
+            # xrimodel draws only the photons the total ARF collects (in no particular
+            # order: nothing here needs them sorted); each then goes to baseline i with
+            # probability A_i(E) / A_total(E)
+            area = xm.EffectiveArea.from_bins(lo, hi, total)
+            ph = xm.sample_photons(self.model, 0.0, float(exposure), area=area, rng=rng,
+                                   sort=False)
+            norm = None
+        else:  # older xrimodel: draw on the peak area, keep with A_total(E) / A_max
+            norm = float(total.max())
+            ph = xm.sample_photons(self.model, 0.0, float(exposure), area=norm, rng=rng)
         e = np.asarray(ph.energy, float)
         row = np.searchsorted(hi, e, side="right")
         inside = (e >= lo[0]) & (row < hi.size)
         row = np.where(inside, row, 0)
-        cum = np.cumsum(areas[:, row], axis=0) / a_max          # (n_baselines, N)
+        if norm is None:
+            inside &= total[row] > 0
+            norm = np.where(inside, total[row], 1.0)
+        cum = np.cumsum(areas[:, row], axis=0) / norm            # (n_baselines, N)
         u = rng.uniform(0.0, 1.0, e.size)
         bid = np.argmax(u[None, :] < cum, axis=0)
         keep = inside & (u < cum[-1])
