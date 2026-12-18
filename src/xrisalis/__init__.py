@@ -67,6 +67,10 @@ from .reconstruct import (
     visibilities,
 )
 from .simulate import (
+    band_arf,
+    band_channels,
+    channel_probability,
+    detection_probability,
     fresnel_diffraction,
     generate_photons,
     off_axis_angles,
@@ -112,6 +116,10 @@ from .units import to_arcsec, to_deg, to_kev, to_rad, to_radec_deg, to_seconds
 
 __all__ = [
     "ARF",
+    "band_arf",
+    "band_channels",
+    "channel_probability",
+    "detection_probability",
     "RMF",
     "Baseline",
     "SlattedMirrorBaseline",

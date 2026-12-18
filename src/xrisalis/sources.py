@@ -861,7 +861,9 @@ class XrimodelSource(SourceModel):
         (an ``xm.EffectiveArea``); each then goes to baseline ``i`` with probability
         ``A_i(E) / A_total(E)``. With an xrimodel too old for that, photons are drawn
         on the peak total area ``A_max`` and kept on baseline ``i`` with probability
-        ``A_i(E) / A_max`` (or dropped). Both are exact Poisson thinning. Energies are
+        ``A_i(E) / A_max`` (or dropped). Both are exact Poisson thinning. An ARF from
+        :func:`xrisalis.simulate.band_arf` multiplies every area by its per-bin
+        detection probability (constant on a bin, as the areas are). Energies are
         continuous; photons are not ordered in time.
         Returns the same dict as :func:`xrisalis.simulate.sample_photons`, with
         ``src_id`` the layer index (names in :attr:`layer_names`).
@@ -871,6 +873,8 @@ class XrimodelSource(SourceModel):
         rng = np.random.default_rng() if rng is None else rng
         lo, hi = np.asarray(arf.energ_lo, float), np.asarray(arf.energ_hi, float)
         areas = np.array([np.asarray(resp, float) for _, resp in arf.per_baseline])
+        if getattr(arf, "detect_prob", None) is not None:  # see simulate.band_arf
+            areas = areas * np.asarray(arf.detect_prob, float)[None, :]
         total = areas.sum(axis=0)
         if hasattr(xm, "EffectiveArea"):
             # xrimodel draws only the photons the total ARF collects (in no particular
