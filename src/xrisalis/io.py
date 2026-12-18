@@ -298,9 +298,21 @@ class EventList:
         return arr
 
     def _attitude_per_event(self, stream):
-        """Attitude ``(N, 3)`` per event, interpolated at the event times."""
+        """Attitude ``(N, 3)`` per event, interpolated at the event times.
+
+        The last result is kept, keyed on the stream, times and time step
+        (by identity), so the roll and boresight lookups of one
+        reconstruction interpolate once. Treat the returned array as
+        read-only.
+        """
         from .pointing import attitude_at
-        return attitude_at(stream, self.time_step, self.time)
+        key = (stream, self.time, self.time_step)
+        cached = self.__dict__.get("_attitude_cache")
+        if cached is not None and all(a is b for a, b in zip(cached[0], key)):
+            return cached[1]
+        att = attitude_at(stream, self.time_step, self.time)
+        self.__dict__["_attitude_cache"] = (key, att)
+        return att
 
     def roll_per_event_from(self, attitude=None):
         """Roll [rad] per event from ``attitude`` (see :meth:`attitude_stream`),

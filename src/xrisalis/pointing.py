@@ -320,17 +320,29 @@ def attitude_at(stream, time_step, times):
     photon sees is that of its own arrival time rather than of the row it falls
     in. Roll is unwrapped before interpolating, so a stream that wraps at 2 pi
     interpolates correctly. A constant column is returned exactly.
+
+    The rows are evenly spaced, so each time's row and weight come from
+    ``t / time_step`` directly rather than from a search, which matters for
+    photon times in no particular order.
     """
     stream = np.atleast_2d(np.asarray(stream, dtype=float))
     ts = float(time_step)
     if not ts > 0:
         raise ValueError(f"time_step must be positive; got {time_step}")
-    t = np.asarray(times, dtype=float)
-    grid = np.arange(stream.shape[0], dtype=float) * ts
-    cols = []
+    t = np.ravel(np.asarray(times, dtype=float))
+    n_rows = stream.shape[0]
+    out = np.empty(t.shape + (stream.shape[1],))
+    if n_rows > 1:
+        f = np.clip(t / ts, 0.0, n_rows - 1.0)
+        i = np.clip(f.astype(np.int64), 0, n_rows - 2)  # NaN times stay NaN via w
+        w = f - i
     for k in range(stream.shape[1]):
         c = stream[:, k]
         if k == 2:
             c = np.unwrap(c)
-        cols.append(np.interp(t, grid, c))
-    return np.column_stack(cols) if cols else np.zeros((t.size, 0))
+        if n_rows == 1 or np.all(c == c[0]):
+            out[..., k] = c[0]
+        else:
+            lo = c[i]
+            out[..., k] = lo + w * (c[i + 1] - lo)
+    return out
